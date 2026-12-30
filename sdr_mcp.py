@@ -275,6 +275,8 @@ def hardware() -> dict:
         hw["device"] = m.group(1).strip() if m else None
         if "No supported devices found" in out or "No matching devices" in out:
             hw["error"] = "no RTL-SDR device found"
+        elif not hw.get("device"):
+            hw["error"] = "RTL-SDR device not accessible (unplugged or busy)"
     except Exception as e:  # pragma: no cover - hardware dependent
         hw["error"] = str(e)
     for key, rng in TUNER_RANGES.items():
@@ -282,7 +284,8 @@ def hardware() -> dict:
             hw["range_mhz"] = list(rng)
     gain_env = os.environ.get("SDR_GAIN")
     hw["gain"] = float(gain_env) if gain_env else (max(hw["gains"]) if hw["gains"] else 40.0)
-    _HW = hw
+    if not hw.get("error"):
+        _HW = hw
     return hw
 
 

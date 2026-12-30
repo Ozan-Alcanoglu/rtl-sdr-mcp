@@ -87,3 +87,20 @@ def test_server_registers_tools():
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert {"sdr_info", "spectrum_sweep", "waterfall", "listen", "activity_monitor",
             "decode_devices", "satellite_passes", "record_iq"} <= names
+
+
+def test_hardware_retries_after_missing_device(monkeypatch):
+    class Result:
+        def __init__(self, out):
+            self.stdout, self.stderr = out, ""
+
+    monkeypatch.setattr(s, "_HW", None)
+    monkeypatch.setattr(s, "tool_path", lambda name: name)
+    replies = [
+        Result("No supported devices found.\n"),
+        Result("Using device 0: Generic\nFound Fitipower FC0013 tuner\nSupported gain values (2): -9.9 19.7\n"),
+    ]
+    monkeypatch.setattr(s.subprocess, "run", lambda *a, **k: replies.pop(0))
+    assert s.hardware().get("error") == "no RTL-SDR device found"
+    hw = s.hardware()
+    assert hw["tuner"] == "Fitipower FC0013" and "error" not in hw
