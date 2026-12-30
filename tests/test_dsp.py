@@ -93,17 +93,17 @@ def test_scan_tv_channels_flags_analog_and_wideband():
     f = np.arange(470e6, 790e6, 80e3)
     rng = np.random.default_rng(4)
     p = rng.normal(-80, 0.6, f.size)
-    # analog channel 24 (494-502 MHz): vision carrier 495.25, sound 500.75, a few sidebands
-    for freq, amp in [(495.25e6, 35), (495.265625e6, 14), (495.234375e6, 12), (500.75e6, 18)]:
+    # analog channel 30 (542-550 MHz): vision carrier 543.25, sound 548.75, a few sidebands
+    for freq, amp in [(543.25e6, 35), (543.265625e6, 14), (543.234375e6, 12), (548.75e6, 18)]:
         p[np.argmin(abs(f - freq))] += amp
-    wide = (f >= 518e6) & (f < 526e6)  # channel 27, flat 8 MHz block
+    wide = (f >= 566e6) & (f < 574e6)  # channel 33, flat 8 MHz block
     p[wide] += 12
     chans, _ = s.scan_tv_channels(f, p, threshold_db=8)
     by = {c["channel"]: c for c in chans}
-    assert 24 in by and 27 in by
-    assert by[24]["hint"].startswith("analog TV")
-    assert by[24]["vision_snr_db"] > 20 and by[24]["sound_snr_db"] > 10
-    assert by[27]["hint"].startswith("wideband")
+    assert 30 in by and 33 in by
+    assert by[30]["hint"].startswith("analog TV")
+    assert by[30]["vision_snr_db"] > 20 and by[30]["sound_snr_db"] > 10
+    assert by[33]["hint"].startswith("wideband")
 
 
 def test_hardware_retries_after_missing_device(monkeypatch):
