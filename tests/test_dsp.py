@@ -47,6 +47,21 @@ def test_analyze_iq_measures_tone_offset_and_bursts():
     assert st["bursts_count"] == 4
 
 
+def test_analyze_iq_reports_strongest_peaks():
+    fs, center, tune = 2.048e6, 434.0e6, 434.0e6 - 512e3
+    t = np.arange(int(fs * 0.5)) / fs
+    rng = np.random.default_rng(2)
+    iq = (10 * np.exp(2j * np.pi * (512e3 + 15.625e3) * t)
+          + 5 * np.exp(2j * np.pi * (512e3 - 31.25e3) * t)
+          + rng.normal(0, 1, t.size) + 1j * rng.normal(0, 1, t.size))
+    _, _, _, st = s.analyze_iq(iq, fs, tune, center, 200e3)
+    offsets = [round(p["offset_khz"], 1) for p in st["peaks"][:2]]
+    assert any(abs(o - 15.5) < 1.0 for o in offsets)
+    assert any(abs(o + 31.0) < 1.0 for o in offsets)
+    assert all(p["snr_db"] > 6 for p in st["peaks"][:2])
+    assert all(p["band"].startswith("ISM 433") for p in st["peaks"][:2])
+
+
 def test_activity_channels_flags_intermittent():
     f = np.linspace(433e6, 435e6, 400)
     M = np.full((20, 400), -40.0)
@@ -71,4 +86,4 @@ def test_server_registers_tools():
     mcp = s.build_server()
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert {"sdr_info", "spectrum_sweep", "waterfall", "listen", "activity_monitor",
-            "decode_devices", "satellite_passes"} <= names
+            "decode_devices", "satellite_passes", "record_iq"} <= names

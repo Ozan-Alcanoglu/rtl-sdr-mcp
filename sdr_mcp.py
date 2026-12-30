@@ -31,6 +31,8 @@ import numpy as np
 
 DATA = Path(os.environ.get("SDR_DATA_DIR", Path.home() / "rtl-sdr-mcp-data")).expanduser()
 DEVICE = os.environ.get("SDR_DEVICE", "0")
+PPM = float(os.environ.get("SDR_PPM", "0") or 0)
+WHISPER_CLI = os.environ.get("WHISPER_CLI")
 WHISPER_MODEL = Path(os.environ.get("WHISPER_MODEL", Path.home() / ".cache/whisper/ggml-small.bin")).expanduser()
 LAT = os.environ.get("SDR_LAT")
 LON = os.environ.get("SDR_LON")
@@ -121,6 +123,26 @@ def find_peaks(f: np.ndarray, p: np.ndarray, thresh_db: float = 7, max_n: int = 
     return out[:max_n], floor
 
 
+def spectral_peaks(freqs: np.ndarray, avg_db: np.ndarray, noise_db: float, center_hz: float,
+                   min_snr_db: float = 6.0, max_n: int = 12):
+    """Strongest narrow lines in an averaged spectrum; peaks must be local maxima and are spaced >= 3 bins."""
+    ex = avg_db - noise_db
+    if len(ex) < 3:
+        return []
+    cand = np.where((ex[1:-1] > ex[:-2]) & (ex[1:-1] >= ex[2:]) & (ex[1:-1] >= min_snr_db))[0] + 1
+    cand = cand[np.argsort(ex[cand])[::-1]]
+    picked: list[int] = []
+    for i in cand:
+        if all(abs(int(i) - j) > 2 for j in picked):
+            picked.append(int(i))
+        if len(picked) >= max_n:
+            break
+    return [{"offset_khz": round((freqs[i] - center_hz) / 1e3, 2),
+             "freq_mhz": round(freqs[i] / 1e6, 6),
+             "snr_db": round(float(ex[i]), 1),
+             "band": band_of(freqs[i] / 1e6)} for i in picked]
+
+
 def analyze_iq(iq: np.ndarray, fs: float, tune_hz: float, center_hz: float, span_hz: float, rows: int = 300):
     """Spectrogram of complex IQ cropped to [center-span/2, center+span/2] plus signal statistics."""
     nfft = 1 << int(np.ceil(np.log2(fs / (span_hz / 400))))
@@ -139,6 +161,7 @@ def analyze_iq(iq: np.ndarray, fs: float, tune_hz: float, center_hz: float, span
     db = 10 * np.log10(S + 1e-12)
     noise = float(np.median(db))
     avg = db.mean(axis=0)
+    peaks = spectral_peaks(freqs, avg, noise, center_hz)
     peak_i = int(np.argmax(avg))
     peak_snr = float(avg[peak_i] - noise)
     lin = np.clip(10 ** ((avg - noise) / 10) - 1, 0, None)
@@ -159,6 +182,7 @@ def analyze_iq(iq: np.ndarray, fs: float, tune_hz: float, center_hz: float, span
         "occupied_bw_khz_99pct": occ,
         "active_time_fraction": round(float(active.mean()), 2),
         "bursts_count": int(np.sum(np.diff(active.astype(int)) == 1)) + int(active[0]),
+        "peaks": peaks,
     }
     return db, freqs, noise, stats
 
@@ -214,6 +238,19 @@ def tool_path(name: str) -> str:
         raise RuntimeError(f"`{name}` not found in PATH. Install: "
                            + hints.get(name, "brew install librtlsdr / apt install rtl-sdr"))
     return p
+
+
+def whisper_bin() -> str | None:
+    """Resolve the whisper.cpp CLI, preferring the explicit WHISPER_CLI override."""
+    w = WHISPER_CLI or shutil.which("whisper-cli")
+    if not w:
+        return None
+    return w if Path(w).exists() else shutil.which(w)
+
+
+def ppm_args() -> list[str]:
+    """Frequency correction passed to librtlsdr tools (omitted when zero)."""
+    return ["-p", f"{PPM:g}"] if PPM else []
 
 
 _HW: dict | None = None
@@ -278,7 +315,8 @@ def rtl_power(start, stop, bin_hz, integ, total=None):
     DATA.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".csv", delete=False, dir=DATA) as tf:
         path = tf.name
-    cmd = [tool_path("rtl_power"), "-d", DEVICE, "-f", f"{start}M:{stop}M:{int(bin_hz)}", "-g", gain(), "-i", str(integ)]
+    cmd = [tool_path("rtl_power"), "-d", DEVICE, "-f", f"{start}M:{stop}M:{int(bin_hz)}", "-g", gain(),
+           *ppm_args(), "-i", str(integ)]
     cmd += ["-e", f"{int(total)}s"] if total else ["-1"]
     try:
         subprocess.run(cmd + [path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=(total or 0) + 240)
@@ -294,7 +332,7 @@ def capture_iq(center_hz, fs, seconds):
         path = tf.name
     try:
         subprocess.run([tool_path("rtl_sdr"), "-d", DEVICE, "-f", str(int(tune)), "-s", str(int(fs)), "-g", gain(),
-                        "-n", str(int(fs * seconds)), path],
+                        *ppm_args(), "-n", str(int(fs * seconds)), path],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=seconds + 30)
         raw = np.fromfile(path, dtype=np.uint8).astype(np.float32)
     finally:
@@ -391,8 +429,10 @@ def plot_activity(ex, f, n_sweeps, thresh_db, title):
 
 INSTRUCTIONS = """You control a real RTL-SDR radio receiver (receive only). Call sdr_info first to learn the
 tuner, its frequency range and gain. Only one tool can use the radio at a time, calls are serialized.
+The configured PPM correction is applied to every tune, so reported frequencies are accurate.
 A good workflow: survey (spectrum_sweep) -> watch over time (activity_monitor) -> inspect the signal shape
-(waterfall) -> demodulate, listen and transcribe (listen) -> decode known devices (decode_devices).
+(waterfall; peaks lists narrow carriers/lines) -> demodulate, listen and transcribe (listen) ->
+save raw IQ for offline work (record_iq) -> decode known devices (decode_devices).
 Cheap dongles produce spurs: a narrow, steady, unmodulated line that never changes is usually an artifact;
 verify with a waterfall. Whisper transcripts of music, noise or data signals are often hallucinated, so
 cross-check against the audio spectrogram. Form hypotheses, test them, and state your confidence."""
@@ -413,8 +453,11 @@ def build_server():
         hw = dict(await asyncio.to_thread(hardware))
         g = hw.pop("gains")
         hw["gain_range_db"] = [min(g), max(g)] if g else None
-        return json.dumps({**hw, "local_time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        wcli = whisper_bin()
+        return json.dumps({**hw, "ppm_correction": PPM, "local_time": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
                            "location": {"lat": LAT, "lon": LON} if LAT and LON else None,
+                           "whisper_cli": wcli, "whisper_model": str(WHISPER_MODEL),
+                           "whisper_ready": bool(wcli and WHISPER_MODEL.exists()),
                            "recordings_dir": str(DATA), "max_capture_bw_mhz": 2.0}, indent=1)
 
     @mcp.tool()
@@ -453,6 +496,29 @@ def build_server():
                              f"Waterfall {center_mhz} MHz ±{span / 2e3:.0f} kHz ({band_of(center_mhz)})")
         return [json.dumps(stats, indent=1), Image(data=img, format="png")]
 
+    @mcp.tool()
+    async def record_iq(center_mhz: float, seconds: float = 5, sample_rate_msps: float = 2.4) -> str:
+        """Capture raw 8-bit IQ (cu8) centered on a frequency and save it under the recordings dir for offline
+        analysis. seconds 1-30, sample_rate_msps 1.0-2.4 (default 2.4). Returns the saved file path, size and
+        metadata. The saved stream has the configured PPM correction applied, so it is centred on center_mhz.
+        Read it with numpy: np.fromfile(path, np.uint8) -> interleaved I,Q (minus 127.5)."""
+        check_freq(center_mhz)
+        seconds = min(max(seconds, 1), 30)
+        rate = min(max(sample_rate_msps, 1.0), 2.4) * 1e6
+        DATA.mkdir(parents=True, exist_ok=True)
+        path = DATA / f"{stamp()}_{center_mhz:.4f}_iq.cu8"
+        samples = int(rate * seconds)
+        cmd = [tool_path("rtl_sdr"), "-d", DEVICE, "-f", str(int(center_mhz * 1e6)), "-s", str(int(rate)),
+               "-g", gain(), *ppm_args(), "-n", str(samples), str(path)]
+        async with lock:
+            r = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=seconds + 30)
+        if r.returncode != 0 or not path.exists():
+            raise RuntimeError(f"rtl_sdr failed: {(r.stderr or r.stdout).strip()[:400]}")
+        size = path.stat().st_size
+        return json.dumps({"center_mhz": center_mhz, "sample_rate_msps": round(rate / 1e6, 3),
+                           "seconds": round(size / 2 / rate, 2), "samples": size // 2,
+                           "path": str(path), "ppm_correction": PPM}, indent=1)
+
     modes = {  # rtl_fm modulation, sample rate, audio rate, extra args
         "wfm": ("fm", 200000, 32000, ["-E", "deemp"]),
         "nfm": ("fm", 16000, 16000, []),
@@ -477,7 +543,7 @@ def build_server():
         name = f"{stamp()}_{freq_mhz:.4f}_{mode}"
         raw, wav = DATA / f"{name}.raw", DATA / f"{name}.wav"
         cmd = [tool_path("rtl_fm"), "-d", DEVICE, "-M", m, "-f", f"{freq_mhz}M", "-s", str(fs), "-r", str(rate),
-               "-g", gain(), *extra]
+               "-g", gain(), *ppm_args(), *extra]
         if squelch:
             cmd += ["-l", str(squelch)]
         async with lock:
@@ -491,14 +557,14 @@ def build_server():
                 "audio_rms": round(float(np.sqrt(np.mean(a ** 2))) if len(a) else 0.0, 1),
                 "silence_fraction": round(float(np.mean(np.abs(a) < 50)) if len(a) else 1.0, 2)}
         if transcribe and len(a) > out_rate:
-            whisper = shutil.which("whisper-cli")
+            whisper = whisper_bin()
             if whisper and WHISPER_MODEL.exists():
                 r = await asyncio.to_thread(subprocess.run, [whisper, "-m", str(WHISPER_MODEL), "-l", language,
                                                              "-nt", "-np", "-f", str(wav)],
                                             capture_output=True, text=True, timeout=240)
                 info["transcript"] = " ".join(r.stdout.split()) or "(no speech recognised)"
             else:
-                info["transcript"] = "(transcription unavailable: install whisper.cpp and set WHISPER_MODEL)"
+                info["transcript"] = "(transcription unavailable: install whisper.cpp and set WHISPER_CLI/WHISPER_MODEL)"
         out = [json.dumps(info, ensure_ascii=False, indent=1)]
         if len(a) > 4096:
             out.append(Image(data=plot_audio(a, out_rate, f"Audio spectrogram {freq_mhz} MHz ({mode})"), format="png"))
@@ -536,7 +602,8 @@ def build_server():
         seconds = int(min(max(seconds, 10), 300))
         async with lock:
             r = await asyncio.to_thread(subprocess.run, [tool_path("rtl_433"), "-d", DEVICE, "-f", f"{freq_mhz}M",
-                                                         "-T", str(seconds), "-F", "json", "-M", "level", "-M", "time:iso"],
+                                                         "-g", gain(), *ppm_args(), "-T", str(seconds),
+                                                         "-F", "json", "-M", "level", "-M", "time:iso"],
                                         capture_output=True, text=True, timeout=seconds + 30)
         devs: dict = {}
         for line in r.stdout.splitlines():

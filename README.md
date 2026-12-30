@@ -10,6 +10,15 @@
 
 Most SDR + AI projects pipe recordings into an LLM after the fact. Here the model **drives the receiver**. It picks frequencies, chooses what to look at, forms hypotheses about unknown signals and tests them. Spectra, waterfalls and audio spectrograms come back as **images**, so a multimodal model reasons about signal shape the way a human operator does.
 
+## This fork
+
+Adds to upstream [kiritomp3/rtl-sdr-mcp](https://github.com/kiritomp3/rtl-sdr-mcp):
+
+- `SDR_PPM` — local-oscillator correction in ppm, passed as `-p` to `rtl_sdr`, `rtl_fm`, `rtl_power` and `rtl_433`, so every tool and saved IQ file is centred on the requested frequency.
+- `WHISPER_CLI` — explicit path to the whisper.cpp binary; useful when it is not on `PATH`.
+- `waterfall` now returns `peaks`: the strongest narrow lines in the averaged spectrum, with offset, frequency, SNR and band allocation. Handy for measuring carriers and sideband combs.
+- `record_iq` — save raw `cu8` IQ (1.0–2.4 MS/s, 1–30 s) for offline analysis.
+
 ## A real session
 
 Prompt: *"There is an intermittent transmitter near 434.55 MHz. Figure out what it is."* (Claude, 10 tool calls, ~11 minutes. Translated and condensed from the original run.)
@@ -36,8 +45,9 @@ In the same run it scanned the FM band, found the one station with speech rather
 |---|---|---|
 | `sdr_info` | Detects tuner, frequency range, gain | JSON |
 | `spectrum_sweep` | Sweeps a range, finds signals above the noise floor and tags each with its likely band allocation | JSON + spectrum image |
-| `waterfall` | Captures IQ around a frequency: occupied bandwidth, duty cycle, bursts, SNR | JSON + waterfall image |
+| `waterfall` | Captures IQ around a frequency: occupied bandwidth, duty cycle, bursts, SNR, strongest narrow lines | JSON + waterfall image |
 | `listen` | Demodulates WFM / NFM / AM / USB / LSB, saves WAV, transcribes speech with whisper.cpp | JSON + audio spectrogram |
+| `record_iq` | Saves raw `cu8` IQ around a frequency for offline analysis | JSON + file path |
 | `activity_monitor` | Repeated sweeps for minutes, finds transmitters that are only on now and then | JSON + frequency × time map |
 | `decode_devices` | Decodes 200+ ISM protocols with rtl_433: weather stations, TPMS, doorbells, meters | JSON |
 | `satellite_passes` | Upcoming Meteor-M (LRPT 137.9 MHz) and ISS (145.800 MHz) passes | JSON |
@@ -68,6 +78,7 @@ mkdir -p ~/.cache/whisper && curl -L -o ~/.cache/whisper/ggml-small.bin \
 
 ```bash
 uv tool install git+https://github.com/kiritomp3/rtl-sdr-mcp
+# this fork: uv tool install git+https://github.com/st4inl3s5/rtl-sdr-mcp
 # or: pipx install git+https://github.com/kiritomp3/rtl-sdr-mcp
 ```
 
@@ -103,11 +114,26 @@ Prefer fully autonomous runs? [`examples/agent.sh`](examples/agent.sh) runs Clau
 |---|---|---|
 | `SDR_DEVICE` | `0` | rtl-sdr device index |
 | `SDR_GAIN` | tuner max | Gain in dB |
+| `SDR_PPM` | `0` | Local-oscillator correction in ppm (`-p`) for all tools; measure it against a known carrier |
 | `SDR_LAT`, `SDR_LON` | unset | Your location, for satellite passes |
-| `SDR_DATA_DIR` | `~/rtl-sdr-mcp-data` | Where WAV recordings and TLE cache go |
+| `SDR_DATA_DIR` | `~/rtl-sdr-mcp-data` | Where WAV/IQ recordings and the TLE cache go |
+| `WHISPER_CLI` | `whisper-cli` on `PATH` | whisper.cpp binary; overrides the `PATH` lookup |
 | `WHISPER_MODEL` | `~/.cache/whisper/ggml-small.bin` | whisper.cpp model |
 
 Supported tuners (auto-detected): R820T/T2, R828D, R860 (V4), E4000, FC0012, FC0013, FC2580.
+
+### Frequency correction
+
+RTL-SDR tuners are often tens of ppm off, which shifts every frequency by several kHz at UHF. Record a known carrier, measure how far it lands from its nominal frequency, and set `SDR_PPM` to the value that centres it. The tools pass it as `-p` to `rtl_sdr`, `rtl_fm`, `rtl_power` and `rtl_433`; confirm the sign with `waterfall` so the carrier lands at the frequency you expect. `sdr_info` reports the active correction.
+
+### Raw IQ
+
+`record_iq(center_mhz, seconds, sample_rate_msps)` writes `<timestamp>_<freq>_iq.cu8` under `SDR_DATA_DIR` (interleaved unsigned 8-bit I/Q, 127.5 bias) and returns its path, size and metadata. Read it with NumPy:
+
+```python
+raw = np.fromfile(path, dtype=np.uint8)
+iq = (raw[0::2] - 127.5) + 1j * (raw[1::2] - 127.5)
+```
 
 ## How it works
 
