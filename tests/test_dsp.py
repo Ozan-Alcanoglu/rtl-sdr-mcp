@@ -1,5 +1,6 @@
 """Hardware-free tests for the signal processing helpers."""
 import numpy as np
+import pytest
 
 import sdr_mcp as s
 
@@ -121,3 +122,9 @@ def test_hardware_retries_after_missing_device(monkeypatch):
     assert s.hardware().get("error") == "no RTL-SDR device found"
     hw = s.hardware()
     assert hw["tuner"] == "Fitipower FC0013" and "error" not in hw
+
+
+def test_check_freq_surfaces_device_error(monkeypatch):
+    monkeypatch.setattr(s, "_HW", {"error": "no RTL-SDR device found", "range_mhz": [24, 1766]})
+    with pytest.raises(RuntimeError, match="no RTL-SDR device found"):
+        s.check_freq(495.0)

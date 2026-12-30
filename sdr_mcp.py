@@ -361,7 +361,10 @@ def gain() -> str:
 
 
 def check_freq(*mhz: float):
-    lo, hi = hardware()["range_mhz"]
+    hw = hardware()
+    if hw.get("error"):
+        raise RuntimeError(hw["error"])
+    lo, hi = hw["range_mhz"]
     for f in mhz:
         if not lo <= f <= hi:
             raise ValueError(f"{f} MHz is outside this tuner's range ({lo}-{hi} MHz)")
@@ -517,8 +520,10 @@ def plot_activity(ex, f, n_sweeps, thresh_db, title):
 
 # ---------------------------------------------------------------- MCP server
 
-INSTRUCTIONS = """You control a real RTL-SDR radio receiver (receive only). Call sdr_info first to learn the
-tuner, its frequency range and gain. Only one tool can use the radio at a time, calls are serialized.
+INSTRUCTIONS = """You control a real RTL-SDR radio receiver (receive only). Ask the user to confirm that the
+dongle is plugged in and that you may use the radio before the first capture or scan in a session; the dongle
+may be unplugged between uses. Call sdr_info first to learn the tuner, its frequency range and gain.
+Only one tool can use the radio at a time, calls are serialized.
 The configured PPM correction is applied to every tune, so reported frequencies are accurate.
 A good workflow: survey (scan_band for TV/FM channel tables, spectrum_sweep for a raw sweep) -> watch over time
 (activity_monitor) -> inspect the signal shape
