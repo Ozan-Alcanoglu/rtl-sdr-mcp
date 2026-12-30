@@ -123,6 +123,73 @@ def find_peaks(f: np.ndarray, p: np.ndarray, thresh_db: float = 7, max_n: int = 
     return out[:max_n], floor
 
 
+# UHF television channels in the European 8 MHz raster (channel 21 starts at 470 MHz).
+UHF_TV_CHANNELS = [(n, 470.0 + 8.0 * (n - 21), 470.0 + 8.0 * (n - 21) + 8.0) for n in range(21, 61)]
+
+
+def slow_floor(p_db: np.ndarray, blocks: int = 16) -> np.ndarray:
+    """Smooth noise floor that ignores wideband signals: 25th percentile per block, interpolated across bins."""
+    n = len(p_db)
+    if n < 8:
+        return np.full(n, float(np.percentile(p_db, 25)))
+    edges = np.linspace(0, n, blocks + 1).astype(int)
+    centers, vals = [], []
+    for a, b in zip(edges[:-1], edges[1:]):
+        if b <= a:
+            continue
+        centers.append((a + b - 1) / 2.0)
+        vals.append(float(np.percentile(p_db[a:b], 25)))
+    return np.interp(np.arange(n), centers, vals)
+
+
+def scan_tv_channels(f: np.ndarray, p: np.ndarray, threshold_db: float = 8.0):
+    """Group a UHF spectrum into 8 MHz TV channels and flag active ones with an analog/wideband hint.
+
+    Analog PAL B/G puts a narrow vision carrier at lower edge + 1.25 MHz and the FM sound carrier
+    5.5 MHz above it; digital TV fills the 8 MHz channel more evenly. The hint is heuristic and
+    depends on the rtl_power bin size; confirm a candidate with waterfall/listen."""
+    floor = slow_floor(p)
+    ex = p - floor
+    out = []
+    for ch, lo, hi in UHF_TV_CHANNELS:
+        m = (f >= lo * 1e6) & (f < hi * 1e6)
+        if not m.any():
+            continue
+        cf, ce = f[m], ex[m]
+        peak_i = int(np.argmax(ce))
+        peak_snr = float(ce[peak_i])
+        if peak_snr < threshold_db:
+            continue
+        vision, sound = lo + 1.25, lo + 6.75
+
+        def near(freq_mhz):
+            mm = np.abs(cf / 1e6 - freq_mhz) <= 0.16
+            return float(ce[mm].max()) if mm.any() else None
+
+        v_snr, s_snr = near(vision), near(sound)
+        med = float(np.median(ce))
+        if v_snr is not None and v_snr >= threshold_db and v_snr >= peak_snr - 3 and v_snr - med >= 6:
+            hint = f"analog TV (vision carrier near {vision:g} MHz)"
+        elif med >= threshold_db * 0.5 and peak_snr - med < 8:
+            hint = "wideband (digital TV or other)"
+        else:
+            hint = "unclassified"
+        out.append({
+            "channel": ch,
+            "range_mhz": [lo, hi],
+            "vision_mhz": vision,
+            "sound_mhz": sound,
+            "strongest_mhz": round(float(cf[peak_i] / 1e6), 4),
+            "peak_snr_db": round(peak_snr, 1),
+            "vision_snr_db": round(v_snr, 1) if v_snr is not None else None,
+            "sound_snr_db": round(s_snr, 1) if s_snr is not None else None,
+            "median_snr_db": round(med, 1),
+            "hint": hint,
+        })
+    out.sort(key=lambda c: -c["peak_snr_db"])
+    return out, floor
+
+
 def spectral_peaks(freqs: np.ndarray, avg_db: np.ndarray, noise_db: float, center_hz: float,
                    min_snr_db: float = 6.0, max_n: int = 12):
     """Strongest narrow lines in an averaged spectrum; peaks must be local maxima and are spaced >= 3 bins."""
@@ -389,6 +456,26 @@ def plot_spectrum(f, p, floor, peaks, title):
     return _png(fig)
 
 
+def plot_tv_scan(f, p, floor, channels, title):
+    plt = _plt()
+    fig, ax = plt.subplots(figsize=(13, 4.5), dpi=100)
+    _dark(fig, ax)
+    ax.plot(f / 1e6, p, color="#5ad1ff", lw=0.7)
+    ax.plot(f / 1e6, floor, color="#555", lw=0.6, ls="--")
+    for ch in channels:
+        lo, hi = ch["range_mhz"]
+        ax.axvspan(lo, hi, color="#ffd166", alpha=0.10)
+        y = p[np.argmin(abs(f / 1e6 - ch["strongest_mhz"]))]
+        ax.annotate(f"ch{ch['channel']} {ch['strongest_mhz']:.3f}", (ch["strongest_mhz"], y), color="#ffd166",
+                    fontsize=7, ha="center", xytext=(0, 6), textcoords="offset points")
+    ax.set_xlabel("MHz")
+    ax.set_ylabel("dB")
+    ax.set_title(title)
+    ax.grid(color="#222", lw=0.5)
+    fig.tight_layout()
+    return _png(fig)
+
+
 def plot_waterfall(db, freqs, noise, center_hz, duration, peak_snr, title):
     plt = _plt()
     fig, ax = plt.subplots(figsize=(9, 6), dpi=100)
@@ -433,7 +520,8 @@ def plot_activity(ex, f, n_sweeps, thresh_db, title):
 INSTRUCTIONS = """You control a real RTL-SDR radio receiver (receive only). Call sdr_info first to learn the
 tuner, its frequency range and gain. Only one tool can use the radio at a time, calls are serialized.
 The configured PPM correction is applied to every tune, so reported frequencies are accurate.
-A good workflow: survey (spectrum_sweep) -> watch over time (activity_monitor) -> inspect the signal shape
+A good workflow: survey (scan_band for TV/FM channel tables, spectrum_sweep for a raw sweep) -> watch over time
+(activity_monitor) -> inspect the signal shape
 (waterfall; peaks lists narrow carriers/lines) -> demodulate, listen and transcribe (listen) ->
 save raw IQ for offline work (record_iq) -> decode known devices (decode_devices).
 Cheap dongles produce spurs: a narrow, steady, unmodulated line that never changes is usually an artifact;
@@ -480,6 +568,61 @@ def build_server():
         img = plot_spectrum(f, p, floor, peaks, f"Spectrum {start_mhz}-{stop_mhz} MHz, bin {bin_hz / 1e3:.1f} kHz")
         text = json.dumps({"bin_khz": round(bin_hz / 1e3, 2), "noise_floor_db": round(float(np.median(p)), 1),
                            "signals": peaks}, indent=1)
+        return [text, Image(data=img, format="png")]
+
+    @mcp.tool()
+    async def scan_band(start_mhz: float, stop_mhz: float, preset: str = "auto", threshold_db: float = 8,
+                        integration_s: float = 2, max_signals: int = 30):
+        """Scan a frequency range for active signals and return a channel/signal table plus a spectrum image.
+        preset:
+          auto    - fm for 87.5-108 MHz, tv for 470-790 MHz, otherwise generic
+          tv      - UHF TV channels 21-60 (8 MHz raster): reports active channels with vision (lower edge +
+                    1.25 MHz) and sound (vision + 5.5 MHz) SNR and a heuristic analog/wideband hint
+          fm      - 87.5-108 MHz FM broadcast band: reports signal peaks
+          generic - any range: reports signal peaks above the noise floor
+        bin size is chosen automatically; integration_s 1-10 s per sweep. For TV, confirm a candidate with
+        waterfall/listen before trusting the hint."""
+        if not 0 < start_mhz < stop_mhz:
+            raise ValueError("require 0 < start_mhz < stop_mhz")
+        check_freq(start_mhz, stop_mhz)
+        integration_s = min(max(integration_s, 1.0), 10.0)
+        max_signals = int(min(max(max_signals, 1), 80))
+        if preset not in ("auto", "tv", "fm", "generic"):
+            raise ValueError("preset must be one of auto, tv, fm, generic")
+        if preset == "auto":
+            if 87.5 <= start_mhz and stop_mhz <= 108.0:
+                preset = "fm"
+            elif 470.0 <= start_mhz and stop_mhz <= 790.0:
+                preset = "tv"
+            else:
+                preset = "generic"
+        if preset == "tv" and not (470.0 <= start_mhz and stop_mhz <= 790.0):
+            raise ValueError("tv preset covers UHF channels 21-60 only (470-790 MHz); use generic for other ranges")
+        if preset == "fm" and not (87.5 <= start_mhz and stop_mhz <= 108.0):
+            raise ValueError("fm preset covers 87.5-108 MHz; use generic for other ranges")
+        span = stop_mhz - start_mhz
+        bin_hz = max(5e3, min(200e3, span * 1e6 / 4000))
+        async with lock:
+            sweeps = await asyncio.to_thread(rtl_power, start_mhz, stop_mhz, bin_hz, integration_s)
+        if not sweeps:
+            return "No data from rtl_power (is the dongle connected and not in use?)"
+        _, f, p = sweeps[-1]
+        if preset == "tv":
+            channels, floor = scan_tv_channels(f, p, threshold_db)
+            img = plot_tv_scan(f, p, floor, channels,
+                              f"UHF TV scan {start_mhz:g}-{stop_mhz:g} MHz, bin {bin_hz / 1e3:.1f} kHz")
+            text = json.dumps({"preset": "tv", "range_mhz": [start_mhz, stop_mhz],
+                               "bin_khz": round(bin_hz / 1e3, 2), "active_channels": len(channels),
+                               "channels": channels[:max_signals],
+                               "hint_note": "analog TV hint = narrow vision carrier at lower edge +1.25 MHz; "
+                                            "wideband = flat energy filling the 8 MHz channel"}, indent=1)
+            return [text, Image(data=img, format="png")]
+        signals, floor = find_peaks(f, p, threshold_db, max_signals)
+        img = plot_spectrum(f, p, floor, signals,
+                            f"{preset.upper()} scan {start_mhz:g}-{stop_mhz:g} MHz, bin {bin_hz / 1e3:.1f} kHz")
+        text = json.dumps({"preset": preset, "range_mhz": [start_mhz, stop_mhz],
+                           "bin_khz": round(bin_hz / 1e3, 2), "noise_floor_db": round(float(np.median(p)), 1),
+                           "signals": signals}, indent=1)
         return [text, Image(data=img, format="png")]
 
     @mcp.tool()

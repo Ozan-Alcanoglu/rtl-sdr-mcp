@@ -86,7 +86,24 @@ def test_server_registers_tools():
     mcp = s.build_server()
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert {"sdr_info", "spectrum_sweep", "waterfall", "listen", "activity_monitor",
-            "decode_devices", "satellite_passes", "record_iq"} <= names
+            "decode_devices", "satellite_passes", "record_iq", "scan_band"} <= names
+
+
+def test_scan_tv_channels_flags_analog_and_wideband():
+    f = np.arange(470e6, 790e6, 80e3)
+    rng = np.random.default_rng(4)
+    p = rng.normal(-80, 0.6, f.size)
+    # analog channel 24 (494-502 MHz): vision carrier 495.25, sound 500.75, a few sidebands
+    for freq, amp in [(495.25e6, 35), (495.265625e6, 14), (495.234375e6, 12), (500.75e6, 18)]:
+        p[np.argmin(abs(f - freq))] += amp
+    wide = (f >= 518e6) & (f < 526e6)  # channel 27, flat 8 MHz block
+    p[wide] += 12
+    chans, _ = s.scan_tv_channels(f, p, threshold_db=8)
+    by = {c["channel"]: c for c in chans}
+    assert 24 in by and 27 in by
+    assert by[24]["hint"].startswith("analog TV")
+    assert by[24]["vision_snr_db"] > 20 and by[24]["sound_snr_db"] > 10
+    assert by[27]["hint"].startswith("wideband")
 
 
 def test_hardware_retries_after_missing_device(monkeypatch):

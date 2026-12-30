@@ -18,6 +18,7 @@ Adds to upstream [kiritomp3/rtl-sdr-mcp](https://github.com/kiritomp3/rtl-sdr-mc
 - `WHISPER_CLI` — explicit path to the whisper.cpp binary; useful when it is not on `PATH`.
 - `waterfall` now returns `peaks`: the strongest narrow lines in the averaged spectrum, with offset, frequency, SNR and band allocation. Handy for measuring carriers and sideband combs.
 - `record_iq` — save raw `cu8` IQ (1.0–2.4 MS/s, 1–30 s) for offline analysis.
+- `scan_band` — channelized band scan: UHF TV channels (8 MHz raster, vision/sound carrier SNR and an analog-vs-wideband hint), FM broadcast peaks, or a generic signal list, with a spectrum image.
 
 ## A real session
 
@@ -45,6 +46,7 @@ In the same run it scanned the FM band, found the one station with speech rather
 |---|---|---|
 | `sdr_info` | Detects tuner, frequency range, gain | JSON |
 | `spectrum_sweep` | Sweeps a range, finds signals above the noise floor and tags each with its likely band allocation | JSON + spectrum image |
+| `scan_band` | Channelized scan: UHF TV channels (vision/sound carriers + analog/wideband hint), FM stations, or generic peaks | JSON + spectrum image |
 | `waterfall` | Captures IQ around a frequency: occupied bandwidth, duty cycle, bursts, SNR, strongest narrow lines | JSON + waterfall image |
 | `listen` | Demodulates WFM / NFM / AM / USB / LSB, saves WAV, transcribes speech with whisper.cpp | JSON + audio spectrogram |
 | `record_iq` | Saves raw `cu8` IQ around a frequency for offline analysis | JSON + file path |
@@ -134,6 +136,19 @@ RTL-SDR tuners are often tens of ppm off, which shifts every frequency by severa
 raw = np.fromfile(path, dtype=np.uint8)
 iq = (raw[0::2] - 127.5) + 1j * (raw[1::2] - 127.5)
 ```
+
+### Scanning bands
+
+`scan_band(start_mhz, stop_mhz, preset="auto")` is the survey tool:
+
+```text
+scan_band(470, 790)                 # TV: channels 21-60, 8 MHz raster; reports vision (lower+1.25 MHz)
+                                    # and sound (vision+5.5 MHz) SNR plus an analog/wideband hint
+scan_band(87.5, 108)                # FM: stations as peaks on the 87.5-108 MHz band
+scan_band(430, 440, preset="generic")  # any range: peak list
+```
+
+For TV, a narrow vision carrier at the expected offset with a sound carrier 5.5 MHz above it suggests analog PAL B/G; flat energy filling the channel suggests a wideband/digital signal. The hint is heuristic and depends on the bin size — confirm a candidate channel with `waterfall` and `listen`.
 
 ## How it works
 
